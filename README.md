@@ -539,6 +539,7 @@ Clipboard behavior can also be controlled via environment variables:
       # Defines the number of lines to return. Default 100
       tail: 200
       # Defines the total number of log lines to allow in the view. Default 1000
+      # A view you have scrolled up in holds up to twice as many before it follows again.
       buffer: 500
       # Represents how far to go back in the log timeline in seconds. Setting to -1 will tail logs. Default is -1.
       sinceSeconds: 300 # => tail the last 5 mins.

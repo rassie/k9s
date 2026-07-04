@@ -348,8 +348,6 @@ func (s *logScreen) top() string {
 	return sb.String()
 }
 
-// A view nobody scrolled follows, whether or not it was drawn, showing its
-
 // rows returns what is on screen, row by row.
 func (s *logScreen) rows() []string {
 	w, h := s.screen.Size()
@@ -503,4 +501,226 @@ func TestLogDrawAtTheLineLimitStaysCheap(t *testing.T) {
 	}
 
 	assert.Less(t, fastest, 20*time.Millisecond, "one draw of a view holding 5000 lines")
+}
+
+// A view nobody scrolled follows, whether or not it was drawn, showing its
+// placeholder, before the first lines came in.
+func TestLogFollowsFromTheStart(t *testing.T) {
+	for _, drawnEmpty := range []bool{false, true} {
+		t.Run(fmt.Sprintf("drawnEmpty=%v", drawnEmpty), func(t *testing.T) {
+			s := newLogScreen(t, false)
+			if drawnEmpty {
+				s.draw()
+			}
+
+			for range 3 {
+				s.feed()
+				assert.Equal(t, fmt.Sprintf("line %04d", s.n-visibleLogRows), s.top())
+				assert.False(t, s.v.logs.ScrolledUp())
+			}
+		})
+	}
+}
+
+func TestLogFollowPausesWhenScrolledUp(t *testing.T) {
+	for _, wrap := range []bool{false, true} {
+		t.Run(fmt.Sprintf("wrap=%v", wrap), func(t *testing.T) {
+			s := newLogScreen(t, wrap)
+			s.feed()
+			following := s.top()
+
+			s.press(tcell.KeyUp)
+			paused := s.top()
+			require.NotEqual(t, following, paused)
+
+			s.feed()
+			assert.Equal(t, paused, s.top(), "new lines must not move a view that was scrolled up")
+		})
+	}
+}
+
+func TestLogFollowResumes(t *testing.T) {
+	uu := map[string]func(s *logScreen){
+		"end-key": func(s *logScreen) { s.press(tcell.KeyEnd) },
+		"pushed-past-the-end": func(s *logScreen) {
+			for range 3 {
+				s.press(tcell.KeyDown)
+			}
+		},
+	}
+
+	for k, back := range uu {
+		t.Run(k, func(t *testing.T) {
+			s := newLogScreen(t, false)
+			s.feed()
+			s.press(tcell.KeyUp)
+			back(s)
+			before := s.top()
+
+			s.feed()
+			assert.NotEqual(t, before, s.top(), "the view should follow new lines again")
+			assert.Equal(t, fmt.Sprintf("line %04d", s.n-visibleLogRows), s.top())
+		})
+	}
+}
+
+// A view at its line limit is trimmed as it follows. Neither following nor a
+// pause may be thrown off by that.
+func TestLogFollowAcrossTrimming(t *testing.T) {
+	s := newLogScreen(t, false)
+	s.v.logs.SetLineLimit(200)
+	for range 3 {
+		s.feed()
+		assert.Equal(t, fmt.Sprintf("line %04d", s.n-visibleLogRows), s.top())
+	}
+
+	s.press(tcell.KeyUp)
+	paused := fmt.Sprintf("line %04d", s.n-visibleLogRows-1)
+	assert.Equal(t, paused, s.top(), "one step up is one line up")
+	s.feed()
+	assert.Equal(t, paused, s.top(), "new lines must not move a view that was scrolled up")
+
+	for range 38 {
+		s.press(tcell.KeyDown)
+	}
+	paused = fmt.Sprintf("line %04d", s.n-100-visibleLogRows-1+38)
+	assert.Equal(t, paused, s.top())
+	s.feed()
+	assert.Equal(t, paused, s.top(), "scrolling down short of the end must not end the pause")
+
+	s.press(tcell.KeyEnd)
+	s.feed()
+	assert.Equal(t, fmt.Sprintf("line %04d", s.n-visibleLogRows), s.top())
+}
+
+// A view whose reader went back to the end is trimmed like one that never
+// left it.
+func TestLogIsTrimmedAgainAfterAPause(t *testing.T) {
+	uu := map[string][]tcell.Key{
+		"end":               {tcell.KeyUp, tcell.KeyEnd},
+		"end-from-last-row": {tcell.KeyUp, tcell.KeyDown, tcell.KeyEnd},
+	}
+
+	for k, keys := range uu {
+		t.Run(k, func(t *testing.T) {
+			s := newLogScreen(t, false)
+			s.v.logs.SetLineLimit(200)
+			for range 3 {
+				s.feed()
+			}
+			for _, key := range keys {
+				s.press(key)
+			}
+
+			s.feed()
+			for range 5 {
+				s.feed()
+				assert.LessOrEqual(t, s.lineCount(), 250)
+				assert.Equal(t, fmt.Sprintf("line %04d", s.n-visibleLogRows), s.top())
+			}
+		})
+	}
+}
+
+// A reader who stays scrolled up does not hold on to the log for good. Once
+// the view has twice its limit it follows again and is trimmed.
+func TestLogPauseEndsAtTwiceTheLineLimit(t *testing.T) {
+	s := newLogScreen(t, false)
+	s.v.logs.SetLineLimit(200)
+	for range 3 {
+		s.feed()
+	}
+	s.press(tcell.KeyUp)
+	paused := s.top()
+
+	s.feed()
+	s.feed()
+	assert.Equal(t, paused, s.top())
+	assert.Equal(t, 400, s.lineCount())
+
+	s.feed()
+	assert.Equal(t, 200, s.lineCount())
+	assert.Equal(t, fmt.Sprintf("line %04d", s.n-visibleLogRows), s.top())
+	assert.False(t, s.v.logs.ScrolledUp())
+
+	s.feed()
+	assert.Equal(t, fmt.Sprintf("line %04d", s.n-visibleLogRows), s.top())
+}
+
+// Lines that were cleared away do not count towards the end of a pause.
+func TestLogPauseCountsOnlyTheLinesInTheView(t *testing.T) {
+	s := newLogScreen(t, false)
+	s.v.logs.SetLineLimit(200)
+	s.feed()
+	s.feed()
+	s.v.clearLogs()
+	ll := make([][]byte, 20)
+	for i := range ll {
+		ll[i] = []byte("blee\n")
+	}
+	s.v.appendLines(ll)
+	s.draw()
+	s.press(tcell.KeyUp)
+	paused := s.top()
+
+	s.feed()
+	s.feed()
+	assert.Equal(t, paused, s.top())
+	assert.Equal(t, 220, s.lineCount())
+}
+
+// Following again ends a pause there and then, drawn or not.
+func TestLogFollowEndEndsAPause(t *testing.T) {
+	s := newLogScreen(t, false)
+	s.feed()
+	s.feed()
+	s.press(tcell.KeyUp)
+	require.True(t, s.v.logs.ScrolledUp())
+
+	s.v.logs.FollowEnd(false)
+	assert.False(t, s.v.logs.ScrolledUp())
+}
+
+// Emptying the view, as a new time range or a reload does, starts over at the
+// end: a pause belongs to the lines that were scrolled, not to the view.
+func TestLogFollowAfterClear(t *testing.T) {
+	uu := map[string]tcell.Key{
+		"one-line-up": tcell.KeyUp,
+		"at-the-top":  tcell.KeyHome,
+	}
+
+	for k, key := range uu {
+		t.Run(k, func(t *testing.T) {
+			s := newLogScreen(t, false)
+			s.feed()
+			s.feed()
+			s.press(key)
+
+			s.v.clearLogs()
+			for range 3 {
+				s.feed()
+				assert.Equal(t, fmt.Sprintf("line %04d", s.n-visibleLogRows), s.top())
+				assert.False(t, s.v.logs.ScrolledUp())
+			}
+		})
+	}
+}
+
+// Following must not cost more the more log the view already holds.
+func TestLogFlushDoesNotMeasureTheBuffer(t *testing.T) {
+	s := newLogScreen(t, false)
+	s.v.logs.SetLineLimit(0)
+	for range 200 {
+		s.feed()
+	}
+
+	ll := [][]byte{[]byte("one more line\n")}
+	fastest := time.Hour
+	for range 10 {
+		start := time.Now()
+		s.v.Flush(ll)
+		fastest = min(fastest, time.Since(start))
+	}
+
+	assert.Less(t, fastest, 20*time.Millisecond, "one flush into a view holding 20000 lines")
 }

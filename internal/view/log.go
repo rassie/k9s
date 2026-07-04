@@ -421,13 +421,12 @@ func (l *Log) Flush(lines [][]byte) {
 		}
 		_, _ = l.ansiWriter.Write(lines[i])
 	}
-	if l.follow {
-		if l.columnLock {
-			// Enables end tracking without resetting column
-			l.logs.SetScrollable(false).SetScrollable(true)
-		} else {
-			l.logs.ScrollToEnd()
-		}
+	// New lines do not pull the view back from history the user has scrolled up
+	// to read. That holds until the view has twice the lines it is meant to
+	// keep. Then it follows again and is trimmed, which is likely to cut the
+	// lines they were on.
+	if (l.follow && !l.logs.ScrolledUp()) || l.logs.Overfull() {
+		l.logs.FollowEnd(l.columnLock)
 		l.logs.Trim()
 	}
 }
