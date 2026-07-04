@@ -149,6 +149,17 @@ func TestAllContainerKeyBinding(t *testing.T) {
 	}
 }
 
+// The snapshot is one more stretch of the log to look at, next to the tail, the
+// head and the time ranges.
+func TestFullLogKeyBinding(t *testing.T) {
+	v := view.NewLog(client.PodGVR, &dao.LogOptions{})
+	require.NoError(t, v.Init(makeContext(t)))
+
+	a, ok := v.Logs().Actions().Get(ui.Key7)
+	require.True(t, ok)
+	assert.Equal(t, "full", a.Description)
+}
+
 // ----------------------------------------------------------------------------
 // Helpers...
 

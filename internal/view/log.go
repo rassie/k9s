@@ -32,6 +32,7 @@ import (
 const (
 	logTitle            = "logs"
 	logMessage          = "Waiting for logs...\n"
+	loadingMessage      = "Loading the current log file..."
 	logFmt              = "([hilite:bg:]%s[-:bg:-])[[green:bg:b]%s[-:bg:-]] "
 	logCoFmt            = "([hilite:bg:]%s:[hilite:bg:b]%s[-:bg:-])[[green:bg:b]%s[-:bg:-]] "
 	defaultFlushTimeout = 50 * time.Millisecond
@@ -49,6 +50,7 @@ type Log struct {
 	cancelFn          context.CancelFunc
 	cancelUpdates     bool
 	waiting           bool
+	arrived           bool
 	mx                sync.Mutex
 	follow            bool
 	columnLock        bool
@@ -91,10 +93,7 @@ func (l *Log) Init(ctx context.Context) (err error) {
 		return e
 	}
 	l.logs.SetBorderPadding(0, 0, 1, 1)
-	// The trailing [::D] closes the dim flag: tview's tag parser applies flags
-	// additively, so an unclosed 'd' would bleed into appended log lines.
-	l.logs.SetText("[orange::d]" + logMessage + "[::D]")
-	l.waiting = true
+	l.showPlaceholder(logMessage)
 	l.logs.SetWrap(l.app.Config.K9s.Logger.TextWrap)
 	l.logs.SetLineLimit(l.app.Config.K9s.Logger.BufferSize)
 
@@ -151,13 +150,45 @@ func (l *Log) LogCleared() {
 
 // LogFailed notifies an error occurred.
 func (l *Log) LogFailed(err error) {
-	l.app.QueueUpdateDraw(func() {
-		l.app.Flash().Err(err)
-		l.dropPlaceholder()
-		if _, err = l.ansiWriter.Write([]byte(tview.Escape(color.Colorize(err.Error(), color.Red)))); err != nil {
-			slog.Error("Log line write failed", slogs.Error, err)
-		}
-	})
+	l.app.QueueUpdateDraw(func() { l.showFailure(err) })
+}
+
+func (l *Log) showFailure(err error) {
+	l.app.Flash().Err(err)
+	l.dropPlaceholder()
+	l.arrived = true
+	if _, err = l.ansiWriter.Write([]byte(tview.Escape(color.Colorize(err.Error(), color.Red)))); err != nil {
+		slog.Error("Log line write failed", slogs.Error, err)
+	}
+}
+
+// LogLoading shows how much of a log has come in that is displayed only once it
+// is complete.
+func (l *Log) LogLoading(lines int, size int64) {
+	l.app.QueueUpdateDraw(func() { l.showLoading(lines, size) })
+}
+
+// showLoading puts the progress of a load where the log is going to be.
+// Updates are queued in no guaranteed order, so progress that turns up after
+// the log itself is dropped.
+func (l *Log) showLoading(lines int, size int64) {
+	if l.arrived {
+		return
+	}
+	msg := loadingMessage
+	if lines > 0 {
+		msg += fmt.Sprintf(" %d lines, %.1f MiB", lines, float64(size)/(1024*1024))
+	}
+	l.showPlaceholder(msg + "\n")
+}
+
+// showPlaceholder replaces the view's text with a notice that gives way to the
+// log once that arrives.
+func (l *Log) showPlaceholder(msg string) {
+	// The trailing [::D] closes the dim flag: tview's tag parser applies flags
+	// additively, so an unclosed 'd' would bleed into appended log lines.
+	l.logs.SetText("[orange::d]" + msg + "[::D]")
+	l.waiting = true
 }
 
 // LogChanged updates the logs.
@@ -169,6 +200,7 @@ func (l *Log) LogChanged(lines [][]byte) {
 // still up.
 func (l *Log) appendLines(lines [][]byte) {
 	l.dropPlaceholder()
+	l.arrived = true
 	l.Flush(lines)
 }
 
@@ -182,7 +214,7 @@ func (l *Log) dropPlaceholder() {
 }
 
 func (l *Log) clearLogs() {
-	l.waiting = false
+	l.waiting, l.arrived = false, false
 	l.logs.Clear()
 }
 
@@ -271,6 +303,7 @@ func (l *Log) bindKeys() {
 		ui.Key4:         ui.NewKeyAction("15m", l.sinceCmd(15*60), true),
 		ui.Key5:         ui.NewKeyAction("30m", l.sinceCmd(30*60), true),
 		ui.Key6:         ui.NewKeyAction("1h", l.sinceCmd(60*60), true),
+		ui.Key7:         ui.NewKeyAction("full", l.fullLogCmd, true),
 		tcell.KeyEnter:  ui.NewSharedKeyAction("Filter", l.filterCmd, false),
 		tcell.KeyEscape: ui.NewKeyAction("Back", l.resetCmd, false),
 		ui.KeyQ:         ui.NewKeyAction("Back", l.resetCmd, false),
@@ -332,6 +365,9 @@ func (l *Log) updateTitle() {
 	if l.model.IsHead() {
 		since = "head"
 	}
+	if l.model.IsFullLog() {
+		since = "full"
+	}
 
 	title := " Logs"
 	if l.model.LogOptions().Previous {
@@ -370,7 +406,10 @@ func (l *Log) Flush(lines [][]byte) {
 		}
 	}()
 
-	if len(lines) == 0 || (!l.requestOneRefresh && !l.indicator.AutoScroll()) || l.cancelUpdates {
+	// Turning autoscroll off holds a stream back. A snapshot is no stream: it
+	// arrives once, whole, and is shown.
+	held := !l.requestOneRefresh && !l.indicator.AutoScroll() && !l.model.IsFullLog()
+	if len(lines) == 0 || held || l.cancelUpdates {
 		return
 	}
 	if l.requestOneRefresh {
@@ -405,11 +444,37 @@ func (l *Log) sinceCmd(n int) func(evt *tcell.EventKey) *tcell.EventKey {
 		} else {
 			l.model.SetSinceSeconds(ctx, int64(n))
 		}
+		l.applyRetentionBound()
 		l.requestOneRefresh = true
 		l.updateTitle()
 
 		return nil
 	}
+}
+
+func (l *Log) fullLogCmd(evt *tcell.EventKey) *tcell.EventKey {
+	if l.app.InCmdMode() {
+		return evt
+	}
+	l.clearLogs()
+	l.model.FullLog(l.getContext())
+	l.applyRetentionBound()
+	l.requestOneRefresh = true
+	l.app.Flash().Infof("Loading the current log file (up to %d MiB per container)...", config.DefaultFullLogLimitBytes/(1024*1024))
+	l.updateTitle()
+
+	return nil
+}
+
+// applyRetentionBound keeps the view's line cap in sync with the fetch mode:
+// full-log retains everything (bounded by the byte-limited fetch), every other
+// mode stays capped at the configured buffer size.
+func (l *Log) applyRetentionBound() {
+	if l.model.IsFullLog() {
+		l.logs.SetLineLimit(0)
+		return
+	}
+	l.logs.SetLineLimit(l.app.Config.K9s.Logger.BufferSize)
 }
 
 func (l *Log) toggleAllContainers(evt *tcell.EventKey) *tcell.EventKey {

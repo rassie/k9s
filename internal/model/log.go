@@ -37,29 +37,50 @@ type LogsListener interface {
 
 	// LogCanceled indicates no more logs will come.
 	LogCanceled()
+
+	// LogLoading reports how much has come in of a log that is shown only
+	// once it is complete.
+	LogLoading(lines int, size int64)
+}
+
+// loadingInterval is how often a loading snapshot reports its progress.
+const loadingInterval = 200 * time.Millisecond
+
+// snapshot tracks the fetch of a log that is shown only once all of it is in.
+// Log.mx guards it.
+type snapshot struct {
+	// open counts the streams that are still delivering.
+	open     int
+	lines    int
+	size     int64
+	reported time.Time
 }
 
 // Log represents a resource logger.
 type Log struct {
-	factory      dao.Factory
-	lines        *dao.LogItems
-	listeners    []LogsListener
-	gvr          *client.GVR
-	logOptions   *dao.LogOptions
-	cancelFn     context.CancelFunc
-	mx           sync.RWMutex
-	filter       string
-	lastSent     int
-	flushTimeout time.Duration
+	factory         dao.Factory
+	lines           *dao.LogItems
+	listeners       []LogsListener
+	gvr             *client.GVR
+	logOptions      *dao.LogOptions
+	cancelFn        context.CancelFunc
+	mx              sync.RWMutex
+	filter          string
+	lastSent        int
+	flushTimeout    time.Duration
+	loadingInterval time.Duration
+	// snap is the snapshot being loaded, nil once it is complete or abandoned.
+	snap *snapshot
 }
 
 // NewLog returns a new model.
 func NewLog(gvr *client.GVR, opts *dao.LogOptions, flushTimeout time.Duration) *Log {
 	return &Log{
-		gvr:          gvr,
-		logOptions:   opts,
-		lines:        dao.NewLogItems(),
-		flushTimeout: flushTimeout,
+		gvr:             gvr,
+		logOptions:      opts,
+		lines:           dao.NewLogItems(),
+		flushTimeout:    flushTimeout,
+		loadingInterval: loadingInterval,
 	}
 }
 
@@ -87,6 +108,14 @@ func (l *Log) IsHead() bool {
 	return l.logOptions.Head
 }
 
+// IsFullLog returns whether the full-log snapshot mode is active.
+func (l *Log) IsFullLog() bool {
+	l.mx.RLock()
+	defer l.mx.RUnlock()
+
+	return l.logOptions.FullLog
+}
+
 // ToggleShowTimestamp toggles to logs timestamps.
 func (l *Log) ToggleShowTimestamp(b bool) {
 	l.logOptions.ShowTimestamp = b
@@ -95,14 +124,25 @@ func (l *Log) ToggleShowTimestamp(b bool) {
 
 func (l *Log) Head(ctx context.Context) {
 	l.mx.Lock()
-	l.logOptions.Head = true
+	l.logOptions.Head, l.logOptions.FullLog = true, false
+	l.mx.Unlock()
+	l.Restart(ctx)
+}
+
+// FullLog fetches the current log file as a bounded, non-following snapshot.
+func (l *Log) FullLog(ctx context.Context) {
+	l.mx.Lock()
+	l.logOptions.FullLog, l.logOptions.Head = true, false
+	l.logOptions.LimitBytes = config.DefaultFullLogLimitBytes
 	l.mx.Unlock()
 	l.Restart(ctx)
 }
 
 // SetSinceSeconds sets the logs retrieval time.
 func (l *Log) SetSinceSeconds(ctx context.Context, i int64) {
-	l.logOptions.SinceSeconds, l.logOptions.Head = i, false
+	l.mx.Lock()
+	l.logOptions.SinceSeconds, l.logOptions.Head, l.logOptions.FullLog = i, false, false
+	l.mx.Unlock()
 	l.Restart(ctx)
 }
 
@@ -146,6 +186,9 @@ func (l *Log) Clear() {
 
 // Refresh refreshes the logs.
 func (l *Log) Refresh() {
+	if l.isLoading() {
+		return
+	}
 	l.fireLogCleared()
 	ll := make([][]byte, l.lines.Len())
 	l.lines.Render(0, l.logOptions.ShowTimestamp, ll)
@@ -190,6 +233,9 @@ func (l *Log) ClearFilter() {
 	l.mx.Lock()
 	l.filter = ""
 	l.mx.Unlock()
+	if l.isLoading() {
+		return
+	}
 
 	l.fireLogCleared()
 	ll := make([][]byte, l.lines.Len())
@@ -202,6 +248,9 @@ func (l *Log) Filter(q string) {
 	l.mx.Lock()
 	l.filter = q
 	l.mx.Unlock()
+	if l.isLoading() {
+		return
+	}
 
 	l.fireLogCleared()
 	l.fireLogBuffChanged(0)
@@ -214,6 +263,72 @@ func (l *Log) cancel() {
 		l.cancelFn()
 		l.cancelFn = nil
 	}
+	l.snap = nil
+}
+
+// isLoading reports whether a snapshot is on its way. Until it is complete the
+// listeners have none of its lines, and nothing may hand them a part of it.
+func (l *Log) isLoading() bool {
+	l.mx.RLock()
+	defer l.mx.RUnlock()
+
+	return l.snap != nil
+}
+
+// beginLoad prepares for the given number of log streams. A full log is held
+// back until every one of them has closed, so that it shows up in one piece
+// instead of scrolling by while it loads; for that it returns the snapshot the
+// stream readers report to. Any other fetch is shown as it comes in.
+func (l *Log) beginLoad(streams int) *snapshot {
+	if !l.logOptions.FullLog || streams == 0 {
+		return nil
+	}
+	snap := snapshot{open: streams, reported: time.Now()}
+	l.mx.Lock()
+	l.snap = &snap
+	l.mx.Unlock()
+	l.fireLogLoading(0, 0)
+
+	return &snap
+}
+
+// loaded counts a line towards a snapshot and tells the listeners now and then
+// how far it has come.
+func (l *Log) loaded(snap *snapshot, item *dao.LogItem) {
+	l.mx.Lock()
+	snap.lines++
+	snap.size += int64(len(item.Bytes))
+	lines, size := snap.lines, snap.size
+	report := l.snap == snap && time.Since(snap.reported) >= l.loadingInterval
+	if report {
+		snap.reported = time.Now()
+	}
+	l.mx.Unlock()
+
+	if report {
+		l.fireLogLoading(lines, size)
+	}
+}
+
+// streamClosed notes that one of a snapshot's streams is done. The last one
+// hands the listeners the whole log, or nothing at all if a filter leaves
+// nothing: either way they learn that the load is over. A snapshot that was
+// abandoned in the meantime delivers nothing.
+func (l *Log) streamClosed(snap *snapshot) {
+	l.mx.Lock()
+	defer l.mx.Unlock()
+
+	snap.open--
+	if snap.open > 0 || l.snap != snap {
+		return
+	}
+	l.snap = nil
+	ll, err := l.render(0)
+	if err != nil {
+		l.fireLogError(err)
+	}
+	l.lastSent = l.lines.Len()
+	l.fireLogChanged(ll)
 }
 
 func (l *Log) load(ctx context.Context) error {
@@ -236,8 +351,9 @@ func (l *Log) load(ctx context.Context) error {
 		l.cancel()
 		l.fireLogError(err)
 	}
+	snap := l.beginLoad(len(cc))
 	for _, c := range cc {
-		go l.updateLogs(ctx, c)
+		go l.updateLogs(ctx, c, snap)
 	}
 
 	return nil
@@ -253,8 +369,9 @@ func (l *Log) Append(line *dao.LogItem) {
 	l.logOptions.SinceTime = line.GetTimestamp()
 	// Retention is governed by the buffer, not the (small) tail fetch count, so
 	// scrollback and filtering see the full retained history rather than only
-	// the last Lines entries. Buffer <= 0 means unbounded (full-log mode).
-	if l.logOptions.Buffer <= 0 || l.lines.Len() < int(l.logOptions.Buffer) {
+	// the last Lines entries. Full-log keeps everything (the fetch is bounded by
+	// LimitBytes and doesn't follow); Buffer <= 0 also means unbounded.
+	if l.logOptions.FullLog || l.logOptions.Buffer <= 0 || l.lines.Len() < int(l.logOptions.Buffer) {
 		l.lines.Add(line)
 		return
 	}
@@ -270,6 +387,10 @@ func (l *Log) Notify() {
 	l.mx.Lock()
 	defer l.mx.Unlock()
 
+	// A snapshot goes out whole, once its last stream has closed.
+	if l.snap != nil {
+		return
+	}
 	if l.lastSent < l.lines.Len() {
 		l.fireLogBuffChanged(l.lastSent)
 		l.lastSent = l.lines.Len()
@@ -282,12 +403,16 @@ func (l *Log) ToggleAllContainers(ctx context.Context) {
 	l.Restart(ctx)
 }
 
-func (l *Log) updateLogs(ctx context.Context, c dao.LogChan) {
+func (l *Log) updateLogs(ctx context.Context, c dao.LogChan, snap *snapshot) {
 	for {
 		select {
 		case item, ok := <-c:
 			if !ok {
 				l.Append(item)
+				if snap != nil {
+					l.streamClosed(snap)
+					return
+				}
 				l.Notify()
 				return
 			}
@@ -296,6 +421,10 @@ func (l *Log) updateLogs(ctx context.Context, c dao.LogChan) {
 				return
 			}
 			l.Append(item)
+			if snap != nil {
+				l.loaded(snap, item)
+				continue
+			}
 			var overflow bool
 			l.mx.RLock()
 			overflow = int64(l.lines.Len()-l.lastSent) > l.logOptions.Lines
@@ -367,21 +496,27 @@ func (l *Log) applyFilter(index int, q string) ([][]byte, error) {
 }
 
 func (l *Log) fireLogBuffChanged(index int) {
-	ll := make([][]byte, l.lines.Len()-index)
-	if l.filter == "" {
-		l.lines.Render(index, l.logOptions.ShowTimestamp, ll)
-	} else {
-		ff, err := l.applyFilter(index, l.filter)
-		if err != nil {
-			l.fireLogError(err)
-			return
-		}
-		ll = ff
+	ll, err := l.render(index)
+	if err != nil {
+		l.fireLogError(err)
+		return
 	}
 
 	if len(ll) > 0 {
 		l.fireLogChanged(ll)
 	}
+}
+
+// render returns the lines from index on as they are to be shown, less those
+// the filter leaves out.
+func (l *Log) render(index int) ([][]byte, error) {
+	if l.filter != "" {
+		return l.applyFilter(index, l.filter)
+	}
+	ll := make([][]byte, l.lines.Len()-index)
+	l.lines.Render(index, l.logOptions.ShowTimestamp, ll)
+
+	return ll, nil
 }
 
 func (l *Log) fireLogResume() {
@@ -405,6 +540,16 @@ func (l *Log) fireLogError(err error) {
 func (l *Log) fireLogChanged(lines [][]byte) {
 	for _, lis := range l.listeners {
 		lis.LogChanged(lines)
+	}
+}
+
+func (l *Log) fireLogLoading(lines int, size int64) {
+	var ll []LogsListener
+	l.mx.RLock()
+	ll = l.listeners
+	l.mx.RUnlock()
+	for _, lis := range ll {
+		lis.LogLoading(lines, size)
 	}
 }
 

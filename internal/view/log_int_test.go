@@ -4,6 +4,7 @@
 package view
 
 import (
+	"errors"
 	"fmt"
 	"runtime"
 	"strings"
@@ -32,7 +33,7 @@ func TestLogAutoScroll(t *testing.T) {
 	v.GetModel().Set(ii)
 	v.GetModel().Notify()
 
-	assert.Len(t, v.Hints(), 18)
+	assert.Len(t, v.Hints(), 19)
 
 	v.toggleAutoScrollCmd(nil)
 	assert.Equal(t, "Autoscroll:Off     ColumnLock:Off     FullScreen:Off     Timestamps:Off     Wrap:Off", v.Indicator().GetText(true))
@@ -165,11 +166,12 @@ func (l *logList) LogChanged(ll [][]byte) {
 		l.lines += string(line)
 	}
 }
-func (*logList) LogCanceled()      {}
-func (*logList) LogStop()          {}
-func (*logList) LogResume()        {}
-func (l *logList) LogCleared()     { l.clear++ }
-func (l *logList) LogFailed(error) { l.fail++ }
+func (*logList) LogCanceled()          {}
+func (*logList) LogStop()              {}
+func (*logList) LogResume()            {}
+func (*logList) LogLoading(int, int64) {}
+func (l *logList) LogCleared()         { l.clear++ }
+func (l *logList) LogFailed(error)     { l.fail++ }
 
 func TestLogAppendReplacesThePlaceholder(t *testing.T) {
 	v := NewLog(client.PodGVR, &dao.LogOptions{Path: "fred/p1", Container: "blee"})
@@ -190,6 +192,76 @@ func TestLogAppendKeepsALineThatReadsLikeThePlaceholder(t *testing.T) {
 	v.appendLines([][]byte{[]byte("bozo\n")})
 
 	assert.Equal(t, logMessage+"bozo\n", v.Logs().GetText(true))
+}
+
+// While a snapshot loads, the view says how far it has come.
+func TestLogLoadingShowsProgress(t *testing.T) {
+	v := NewLog(client.PodGVR, &dao.LogOptions{Path: "fred/p1", Container: "blee", FullLog: true})
+	require.NoError(t, v.Init(makeContext(t)))
+	v.clearLogs()
+
+	v.showLoading(0, 0)
+	assert.Equal(t, "Loading the current log file...\n", v.Logs().GetText(true))
+
+	v.showLoading(1234, 5<<20)
+	assert.Equal(t, "Loading the current log file... 1234 lines, 5.0 MiB\n", v.Logs().GetText(true))
+
+	v.appendLines([][]byte{[]byte("blee\n")})
+	assert.Equal(t, "blee\n", v.Logs().GetText(true))
+
+	// The next load starts over.
+	v.clearLogs()
+	v.showLoading(0, 0)
+	assert.Equal(t, "Loading the current log file...\n", v.Logs().GetText(true))
+}
+
+// Updates reach the view in no guaranteed order. Progress that comes in after
+// the log, after the news that there is none, or after its failure must not
+// take their place.
+func TestLogLoadingNeverCoversTheLog(t *testing.T) {
+	uu := map[string]func(v *Log){
+		"lines":    func(v *Log) { v.appendLines([][]byte{[]byte("blee\n")}) },
+		"no-lines": func(v *Log) { v.appendLines(nil) },
+		"failure":  func(v *Log) { v.showFailure(errors.New("boom")) },
+	}
+
+	for k, arrive := range uu {
+		t.Run(k, func(t *testing.T) {
+			v := NewLog(client.PodGVR, &dao.LogOptions{Path: "fred/p1", Container: "blee", FullLog: true})
+			require.NoError(t, v.Init(makeContext(t)))
+			v.clearLogs()
+			v.showLoading(10, 100)
+
+			arrive(v)
+			shown := v.Logs().GetText(true)
+			v.showLoading(20, 200)
+			assert.Equal(t, shown, v.Logs().GetText(true))
+			assert.NotContains(t, shown, "Loading")
+		})
+	}
+}
+
+// Turning autoscroll off pauses a stream. A snapshot comes in one piece and is
+// shown regardless.
+func TestLogAutoScrollOffHoldsOnlyAStream(t *testing.T) {
+	uu := map[string]struct {
+		fullLog bool
+		e       string
+	}{
+		"stream":   {},
+		"snapshot": {fullLog: true, e: "blee\n"},
+	}
+
+	for k, u := range uu {
+		t.Run(k, func(t *testing.T) {
+			v := NewLog(client.PodGVR, &dao.LogOptions{Path: "fred/p1", Container: "blee", FullLog: u.fullLog})
+			require.NoError(t, v.Init(makeContext(t)))
+			v.toggleAutoScrollCmd(nil)
+
+			v.appendLines([][]byte{[]byte("blee\n")})
+			assert.Equal(t, u.e, v.Logs().GetText(true))
+		})
+	}
 }
 
 // Appending must not cost more the more log the view already holds. The
@@ -369,6 +441,37 @@ func TestLogLineLimitAfterAClear(t *testing.T) {
 	}
 	s.v.appendLines(ll)
 	assert.Equal(t, 20, s.lineCount())
+}
+
+// A stream is held to the configured buffer size, a snapshot of the log file
+// is kept whole.
+func TestLogLineLimitGoesByTheFetchMode(t *testing.T) {
+	uu := map[string]struct {
+		fullLog bool
+		e       int
+	}{
+		"stream":   {e: 50},
+		"full-log": {fullLog: true, e: 300},
+	}
+
+	for k, u := range uu {
+		t.Run(k, func(t *testing.T) {
+			v := NewLog(client.PodGVR, &dao.LogOptions{Path: "fred/p1", Container: "blee", FullLog: u.fullLog})
+			require.NoError(t, v.Init(makeContext(t)))
+			v.app.Config.K9s.Logger.BufferSize = 50
+			v.logs.SetLineLimit(20)
+
+			v.applyRetentionBound()
+			ll := make([][]byte, 100)
+			for i := range ll {
+				ll[i] = []byte("blee\n")
+			}
+			for range 3 {
+				v.appendLines(ll)
+			}
+			assert.Equal(t, u.e, strings.Count(v.logs.GetText(false), "\n"))
+		})
+	}
 }
 
 // Zero means no limit.

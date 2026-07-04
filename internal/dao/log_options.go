@@ -4,6 +4,7 @@
 package dao
 
 import (
+	"context"
 	"fmt"
 	"time"
 
@@ -21,8 +22,10 @@ type LogOptions struct {
 	SinceTime        string
 	Lines            int64
 	Buffer           int64
+	LimitBytes       int64
 	SinceSeconds     int64
 	Head             bool
+	FullLog          bool
 	Previous         bool
 	SingleContainer  bool
 	MultiPods        bool
@@ -48,8 +51,10 @@ func (o *LogOptions) Clone() *LogOptions {
 		DefaultContainer: o.DefaultContainer,
 		Lines:            o.Lines,
 		Buffer:           o.Buffer,
+		LimitBytes:       o.LimitBytes,
 		Previous:         o.Previous,
 		Head:             o.Head,
+		FullLog:          o.FullLog,
 		SingleContainer:  o.SingleContainer,
 		MultiPods:        o.MultiPods,
 		ShowTimestamp:    o.ShowTimestamp,
@@ -97,6 +102,20 @@ func (o *LogOptions) ToPodLogOptions() *v1.PodLogOptions {
 		opts.LimitBytes = &maxBytes
 		return &opts
 	}
+	if o.FullLog {
+		// Fetch the container's current log file from its start as a bounded,
+		// non-following snapshot: no tail/since anchors, capped by LimitBytes
+		// (the kube API offers no size preflight and no server-side content
+		// filter, only this byte cap, and it does not serve rotated files).
+		// The cap applies per container stream, so a pod-wide snapshot may
+		// hold up to that much for each container.
+		opts.Follow = false
+		opts.TailLines, opts.SinceSeconds, opts.SinceTime = nil, nil, nil
+		if o.LimitBytes > 0 {
+			opts.LimitBytes = &o.LimitBytes
+		}
+		return &opts
+	}
 	if o.SinceSeconds < 0 {
 		return &opts
 	}
@@ -139,6 +158,27 @@ func backlogLines(o *v1.PodLogOptions) int64 {
 	}
 
 	return *o.TailLines
+}
+
+// sendSnapshotFailure ends a snapshot's stream with the reason it could not be
+// fetched, or not to the end.
+func (o *LogOptions) sendSnapshotFailure(ctx context.Context, out chan<- *LogItem, err error) {
+	select {
+	case <-ctx.Done():
+	case out <- o.ToErrLogItem(fmt.Errorf("log fetch failed for %s: %w", o.Info(), err)):
+	}
+}
+
+// snapshotEnd tells where a full-log snapshot stopped. The API serves only the
+// container's current log file, from its start, and stops at LimitBytes: a
+// fetch that used up the limit is missing the newest lines.
+func (o *LogOptions) snapshotEnd(lines, size int64) error {
+	const mib = 1024 * 1024
+	if o.LimitBytes > 0 && size >= o.LimitBytes {
+		return fmt.Errorf("stopped at the %d MiB limit after %d lines, the newest lines are missing for %s", o.LimitBytes/mib, lines, o.Info())
+	}
+
+	return fmt.Errorf("end of the current log file (%d lines, %.1f MiB) for %s", lines, float64(size)/mib, o.Info())
 }
 
 // ToLogItem add a log header to display po/co information along with the log message.

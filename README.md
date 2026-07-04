@@ -441,6 +441,7 @@ K9s uses aliases to navigate most K8s resources.
 | Benchmark (run/stop)                                                            | `b`                            | Services/Port-forwards                                                 |
 | Toggle text wrap                                                                | `w`                            | Log view                                                               |
 | Toggle timestamp                                                                | `t`                            | Log view                                                               |
+| Full logs (current log file, up to 50 MiB per container)                        | `7`                            | Log view                                                               |
 | Toggle fullscreen                                                               | `f`                            | Log/YAML/Details view                                                  |
 | Refresh/reload view                                                             | `ctrl-r`                       |                                                                        |
 | Trigger (CronJob)                                                               | `t`                            | CronJob view                                                           |

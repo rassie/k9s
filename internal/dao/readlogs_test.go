@@ -133,6 +133,60 @@ func TestReadLogs_DropsOnlyPastTheBacklog(t *testing.T) {
 	assert.Less(t, len(*lines), backlog+live, "live lines should be dropped when the channel is full")
 }
 
+// A snapshot is history from end to end, so all of it has to arrive.
+func TestReadLogs_FullLogKeepsEveryLine(t *testing.T) {
+	const lineCount = 200
+	out := make(chan *LogItem, 2)
+	opts := &LogOptions{Path: "ns/pod", Container: "c1", FullLog: true}
+	lines, done := collectSlowly(out)
+
+	result := readLogs(context.Background(), numberedLines(lineCount), out, opts)
+	close(out)
+	<-done
+
+	assert.Equal(t, streamEOF, result)
+	assert.Len(t, *lines, lineCount)
+}
+
+// The API serves the current log file from its start and stops at the byte
+// limit, so a snapshot has to say whether it got to the end of that file.
+func TestReadLogs_FullLogSaysWhereItEnded(t *testing.T) {
+	const lineCount = 20
+	uu := map[string]struct {
+		limit int64
+		e     string
+	}{
+		"whole-file": {
+			limit: 1 << 20,
+			e:     "end of the current log file (20 lines",
+		},
+		"cut-off": {
+			limit: 64,
+			e:     "newest lines are missing",
+		},
+	}
+
+	for k, u := range uu {
+		t.Run(k, func(t *testing.T) {
+			out := make(chan *LogItem, 2*lineCount)
+			opts := &LogOptions{Path: "ns/pod", Container: "c1", FullLog: true, LimitBytes: u.limit}
+
+			readLogs(context.Background(), numberedLines(lineCount), out, opts)
+			close(out)
+
+			var notices []string
+			for item := range out {
+				if item.IsError {
+					notices = append(notices, string(item.Bytes))
+				}
+			}
+			if assert.Len(t, notices, 1) {
+				assert.Contains(t, notices[0], u.e)
+			}
+		})
+	}
+}
+
 func TestReadLogs_CancelStopsEarly(t *testing.T) {
 	// out is sized to fill exactly with the pre-cancel lines, so the final
 	// line can only be read once ctx is canceled, forcing a deterministic
@@ -215,6 +269,10 @@ func TestBacklogLines(t *testing.T) {
 		},
 		"head": {
 			opts: LogOptions{Lines: 100, Head: true},
+			e:    -1,
+		},
+		"full-log": {
+			opts: LogOptions{Lines: 100, Buffer: 5000, FullLog: true},
 			e:    -1,
 		},
 	}

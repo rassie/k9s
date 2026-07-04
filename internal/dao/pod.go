@@ -354,7 +354,48 @@ func (p *Pod) Scan(_ context.Context, gvr *client.GVR, fqn string, wait bool) (R
 // ----------------------------------------------------------------------------
 // Helpers...
 
+// tailLogs streams a container's log: once for a snapshot, and for as long as
+// it takes for a log that is followed.
 func tailLogs(ctx context.Context, logger Logger, opts *LogOptions) LogChan {
+	if opts.FullLog {
+		return fetchSnapshot(ctx, logger, opts)
+	}
+
+	return followLogs(ctx, logger, opts)
+}
+
+// fetchSnapshot streams a container's log a single time. Trying again would
+// start over from the first line, behind the lines that are already in, and
+// would keep the whole snapshot waiting for a container that may never answer.
+// So a stream that cannot be opened, or breaks off, ends with a line saying so.
+func fetchSnapshot(ctx context.Context, logger Logger, opts *LogOptions) LogChan {
+	size := opts.LogBufferSize
+	if size <= 0 {
+		size = logChannelBuffer
+	}
+	out := make(LogChan, size)
+
+	go func() {
+		defer close(out)
+		req, err := logger.Logs(opts.Path, opts.ToPodLogOptions())
+		if err == nil {
+			var stream io.ReadCloser
+			if stream, err = req.Stream(ctx); err == nil {
+				readLogs(ctx, stream, out, opts)
+				return
+			}
+		}
+		slog.Error("Log snapshot failed",
+			slogs.Container, opts.Info(),
+			slogs.Error, err,
+		)
+		opts.sendSnapshotFailure(ctx, out, err)
+	}()
+
+	return out
+}
+
+func followLogs(ctx context.Context, logger Logger, opts *LogOptions) LogChan {
 	bufSize := opts.LogBufferSize
 	if bufSize <= 0 {
 		bufSize = logChannelBuffer
@@ -485,10 +526,14 @@ func readLogs(ctx context.Context, stream io.ReadCloser, out chan<- *LogItem, op
 
 	r := bufio.NewReader(stream)
 	backlog := backlogLines(opts.ToPodLogOptions())
-	var sent, droppedLines int64
+	var sent, droppedLines, lines, size int64
 
 	for {
 		bytes, err := r.ReadBytes('\n')
+		size += int64(len(bytes))
+		if len(bytes) > 0 {
+			lines++
+		}
 		if err == nil {
 			item := opts.ToLogItem(tviewx.EscapeBytes(bytes))
 			if backlog < 0 || sent < backlog {
@@ -531,11 +576,19 @@ func readLogs(ctx context.Context, stream io.ReadCloser, out chan<- *LogItem, op
 				out <- opts.ToLogItem(tviewx.EscapeBytes(bytes))
 			}
 			slog.Debug("Log reader reached EOF", slogs.Container, opts.Info())
+			if opts.FullLog {
+				out <- opts.ToErrLogItem(opts.snapshotEnd(lines, size))
+				return streamEOF
+			}
 			out <- opts.ToErrLogItem(fmt.Errorf("stream closed: %w for %s", err, opts.Info()))
 			return streamEOF
 		}
 
 		// Non-EOF error
+		if opts.FullLog {
+			opts.sendSnapshotFailure(ctx, out, fmt.Errorf("broke off after %d lines: %w", lines, err))
+			return streamError
+		}
 		slog.Debug("Log stream error, will retry connection",
 			slogs.Container, opts.Info(),
 			slogs.Error, fmt.Errorf("stream error: %w for %s", err, opts.Info()),

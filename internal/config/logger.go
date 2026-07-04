@@ -15,6 +15,13 @@ const (
 
 	// DefaultLogBufferSize is the channel buffer for log streaming.
 	DefaultLogBufferSize = 50
+
+	// DefaultFullLogLimitBytes caps a full-log snapshot fetch per container. The
+	// kube API has no way to preflight log size, so this byte cap bounds both the
+	// transfer and what each container contributes to the retained lines when
+	// the user opts into "full logs". The API counts it from the start of the
+	// log file: a larger file loses its newest lines, not its oldest.
+	DefaultFullLogLimitBytes = 50 * 1024 * 1024
 )
 
 // Logger tracks logger options.
