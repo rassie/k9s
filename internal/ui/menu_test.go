@@ -25,6 +25,20 @@ func TestNewMenu(t *testing.T) {
 	assert.Equal(t, " [#1e90ff:-:b]<b> [#ffffff:-:d]bleeB ", v.GetCell(1, 1).Text)
 }
 
+func TestMenuStylesChanged(t *testing.T) {
+	styles := config.NewStyles()
+	v := ui.NewMenu(styles)
+	v.HydrateMenu(model.MenuHints{
+		{Mnemonic: "a", Description: "bleeA", Visible: true},
+	})
+
+	styles.K9s.Body.BgColor = config.NewColor("red")
+	v.StylesChanged(styles)
+
+	_, bg, _ := v.GetCell(0, 0).Style.Decompose()
+	assert.Equal(t, config.NewColor("red").Color(), bg)
+}
+
 func TestActionHints(t *testing.T) {
 	uu := map[string]struct {
 		aa *ui.KeyActions

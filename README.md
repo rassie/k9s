@@ -1435,6 +1435,7 @@ k9s:
     # Borders styles.
     border:
       fgColor: dodgerblue
+      # Not applied: the focused view is marked by a double border instead.
       focusColor: aliceblue
     # MenuView attributes and styles.
     menu:

@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"regexp"
 	"strconv"
 	"strings"
 
@@ -22,8 +21,8 @@ import (
 	"github.com/derailed/k9s/internal/render"
 	"github.com/derailed/k9s/internal/slogs"
 	"github.com/derailed/k9s/internal/ui"
-	"github.com/derailed/tcell/v2"
-	"github.com/derailed/tview"
+	"github.com/gdamore/tcell/v2"
+	"github.com/rivo/tview"
 	"github.com/sahilm/fuzzy"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -45,15 +44,15 @@ func aliases(m *v1.APIResource, aa sets.Set[string]) sets.Set[string] {
 	return ss
 }
 
-var bracketRX = regexp.MustCompile(`\[(.+?)\[\]`)
-
-func sanitizeEsc(s string) string {
-	return bracketRX.ReplaceAllString(s, `[$1]`)
+// plainText returns the text of v as the user reads it, for copying or saving.
+// tview strips its tags and resolves the escaped brackets itself.
+func plainText(v *tview.TextView) string {
+	return v.GetText(true)
 }
 
 func cpCmd(flash *model.Flash, v *tview.TextView) func(*tcell.EventKey) *tcell.EventKey {
 	return func(evt *tcell.EventKey) *tcell.EventKey {
-		if err := clipboardWrite(sanitizeEsc(v.GetText(true))); err != nil {
+		if err := clipboardWrite(plainText(v)); err != nil {
 			flash.Err(err)
 			return evt
 		}
