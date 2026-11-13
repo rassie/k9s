@@ -442,7 +442,7 @@ K9s uses aliases to navigate most K8s resources.
 | Toggle text wrap                                                                | `w`                            | Log view                                                               |
 | Toggle timestamp                                                                | `t`                            | Log view                                                               |
 | Toggle fullscreen                                                               | `f`                            | Log/YAML/Details view                                                  |
-| Refresh/reload view                                                             | `ctrl-r`                       |                                                                        |
+| Refresh/reload view and repaint the whole screen                                | `ctrl-r`                       | Repaint clears output of other programs, e.g. auth plugin prompts      |
 | Trigger (CronJob)                                                               | `t`                            | CronJob view                                                           |
 | Cordon/Uncordon node                                                            | `u`                            | Node view                                                              |
 | Drain node                                                                      | `r`                            | Node view                                                              |

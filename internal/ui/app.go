@@ -248,9 +248,12 @@ func (a *App) activateCmd(evt *tcell.EventKey) *tcell.EventKey {
 	return nil
 }
 
-// RedrawCmd forces a redraw.
+// redrawCmd repaints every cell of the terminal, which clears output other
+// processes wrote over the UI, such as a login prompt of a cluster auth
+// plugin. A regular draw only repaints cells k9s changed. The key passes on,
+// so views binding it as well still see it.
 func (a *App) redrawCmd(evt *tcell.EventKey) *tcell.EventKey {
-	a.QueueUpdateDraw(func() {})
+	a.Sync()
 	return evt
 }
 

@@ -264,7 +264,7 @@ func (*Help) showGeneral() model.MenuHints {
 		},
 		{
 			Mnemonic:    "Ctrl-r",
-			Description: "Reload",
+			Description: "Reload/Redraw",
 		},
 		{
 			Mnemonic:    "Ctrl-u",

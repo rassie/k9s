@@ -245,11 +245,18 @@ func (a *App) contextNames() ([]string, error) {
 }
 
 func (a *App) keyboard(evt *tcell.EventKey) *tcell.EventKey {
-	if k, ok := a.HasAction(ui.AsKey(evt)); ok && !a.Content.IsTopDialog() {
-		return k.Action(evt)
+	key := ui.AsKey(evt)
+	k, ok := a.HasAction(key)
+	if !ok {
+		return evt
+	}
+	// A dialog keeps app-wide keys to itself, except for the redraw: a
+	// garbled screen needs repainting whatever is on top.
+	if a.Content.IsTopDialog() && key != tcell.KeyCtrlR {
+		return evt
 	}
 
-	return evt
+	return k.Action(evt)
 }
 
 func (a *App) bindKeys() {
