@@ -5,6 +5,8 @@ package view
 
 import (
 	"fmt"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/derailed/k9s/internal/client"
@@ -165,3 +167,51 @@ func (*logList) LogStop()          {}
 func (*logList) LogResume()        {}
 func (l *logList) LogCleared()     { l.clear++ }
 func (l *logList) LogFailed(error) { l.fail++ }
+
+func TestLogAppendReplacesThePlaceholder(t *testing.T) {
+	v := NewLog(client.PodGVR, &dao.LogOptions{Path: "fred/p1", Container: "blee"})
+	require.NoError(t, v.Init(makeContext(t)))
+
+	v.appendLines([][]byte{[]byte("blee\n")})
+	v.appendLines([][]byte{[]byte("bozo\n")})
+
+	assert.Equal(t, "blee\nbozo\n", v.Logs().GetText(true))
+}
+
+// A log line that happens to read like the placeholder is still a log line.
+func TestLogAppendKeepsALineThatReadsLikeThePlaceholder(t *testing.T) {
+	v := NewLog(client.PodGVR, &dao.LogOptions{Path: "fred/p1", Container: "blee"})
+	require.NoError(t, v.Init(makeContext(t)))
+
+	v.appendLines([][]byte{[]byte(logMessage)})
+	v.appendLines([][]byte{[]byte("bozo\n")})
+
+	assert.Equal(t, logMessage+"bozo\n", v.Logs().GetText(true))
+}
+
+// Appending must not cost more the more log the view already holds. The
+// smallest of a few appends is taken so that a reallocation of the growing
+// buffer does not count.
+func TestLogAppendDoesNotReadBackTheBuffer(t *testing.T) {
+	v := NewLog(client.PodGVR, &dao.LogOptions{Path: "fred/p1", Container: "blee"})
+	require.NoError(t, v.Init(makeContext(t)))
+
+	batch := make([][]byte, 100)
+	for i := range batch {
+		batch[i] = []byte(strings.Repeat("x", 200) + "\n")
+	}
+	for range 50 {
+		v.appendLines(batch)
+	}
+
+	least := ^uint64(0)
+	for range 5 {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		v.appendLines(batch)
+		runtime.ReadMemStats(&after)
+		least = min(least, after.TotalAlloc-before.TotalAlloc)
+	}
+
+	assert.Less(t, least, uint64(256<<10), "bytes allocated by one append into a 1 MiB view")
+}

@@ -48,6 +48,7 @@ type Log struct {
 	model             *model.Log
 	cancelFn          context.CancelFunc
 	cancelUpdates     bool
+	waiting           bool
 	mx                sync.Mutex
 	follow            bool
 	columnLock        bool
@@ -93,6 +94,7 @@ func (l *Log) Init(ctx context.Context) (err error) {
 	// The trailing [::D] closes the dim flag: tview's tag parser applies flags
 	// additively, so an unclosed 'd' would bleed into appended log lines.
 	l.logs.SetText("[orange::d]" + logMessage + "[::D]")
+	l.waiting = true
 	l.logs.SetWrap(l.app.Config.K9s.Logger.TextWrap)
 	l.logs.SetMaxLines(l.app.Config.K9s.Logger.BufferSize)
 
@@ -144,18 +146,14 @@ func (l *Log) LogResume() {
 
 // LogCleared clears the logs.
 func (l *Log) LogCleared() {
-	l.app.QueueUpdateDraw(func() {
-		l.logs.Clear()
-	})
+	l.app.QueueUpdateDraw(l.clearLogs)
 }
 
 // LogFailed notifies an error occurred.
 func (l *Log) LogFailed(err error) {
 	l.app.QueueUpdateDraw(func() {
 		l.app.Flash().Err(err)
-		if l.logs.GetText(true) == logMessage {
-			l.logs.Clear()
-		}
+		l.dropPlaceholder()
 		if _, err = l.ansiWriter.Write([]byte(tview.Escape(color.Colorize(err.Error(), color.Red)))); err != nil {
 			slog.Error("Log line write failed", slogs.Error, err)
 		}
@@ -164,12 +162,28 @@ func (l *Log) LogFailed(err error) {
 
 // LogChanged updates the logs.
 func (l *Log) LogChanged(lines [][]byte) {
-	l.app.QueueUpdateDraw(func() {
-		if l.logs.GetText(true) == logMessage {
-			l.logs.Clear()
-		}
-		l.Flush(lines)
-	})
+	l.app.QueueUpdateDraw(func() { l.appendLines(lines) })
+}
+
+// appendLines writes lines to the view, replacing the placeholder if it is
+// still up.
+func (l *Log) appendLines(lines [][]byte) {
+	l.dropPlaceholder()
+	l.Flush(lines)
+}
+
+// dropPlaceholder removes the "waiting" text once something else is about to
+// be shown. Whether it is still up is remembered rather than read back from
+// the view: tview has to walk the whole buffer to return its plain text.
+func (l *Log) dropPlaceholder() {
+	if l.waiting {
+		l.clearLogs()
+	}
+}
+
+func (l *Log) clearLogs() {
+	l.waiting = false
+	l.logs.Clear()
 }
 
 // BufferCompleted indicates input was accepted.
@@ -383,7 +397,7 @@ func (l *Log) Flush(lines [][]byte) {
 
 func (l *Log) sinceCmd(n int) func(evt *tcell.EventKey) *tcell.EventKey {
 	return func(*tcell.EventKey) *tcell.EventKey {
-		l.logs.Clear()
+		l.clearLogs()
 		ctx := l.getContext()
 		if n == 0 {
 			l.model.Head(ctx)
