@@ -5,9 +5,11 @@ package dao
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 )
@@ -66,6 +68,69 @@ func TestReadLogs_DropsOnFullChannel(t *testing.T) {
 	// Some lines should have been dropped since buffer is tiny
 	assert.Less(t, received, lineCount+2, "some lines should be dropped when channel is full")
 	assert.Positive(t, received, "at least some lines should be delivered")
+}
+
+// numberedLines returns a stream of n lines and a reader that collects what
+// arrives on out, taking its time over each line.
+func numberedLines(n int) io.ReadCloser {
+	var sb strings.Builder
+	for i := range n {
+		fmt.Fprintf(&sb, "line %d\n", i)
+	}
+	return io.NopCloser(strings.NewReader(sb.String()))
+}
+
+func collectSlowly(out <-chan *LogItem) (lines *[]string, done chan struct{}) {
+	lines, done = new([]string), make(chan struct{})
+	go func() {
+		defer close(done)
+		for item := range out {
+			if !item.IsError {
+				*lines = append(*lines, strings.TrimSpace(string(item.Bytes)))
+			}
+			time.Sleep(50 * time.Microsecond)
+		}
+	}()
+	return lines, done
+}
+
+// The first lines of a stream are history the server replays, as many as the
+// requested tail. They have to arrive however slowly they are read.
+func TestReadLogs_KeepsTheBacklog(t *testing.T) {
+	const backlog = 100
+	out := make(chan *LogItem, 2)
+	opts := &LogOptions{Path: "ns/pod", Container: "c1", Lines: backlog}
+	lines, done := collectSlowly(out)
+
+	result := readLogs(context.Background(), numberedLines(backlog), out, opts)
+	close(out)
+	<-done
+
+	assert.Equal(t, streamEOF, result)
+	assert.Len(t, *lines, backlog)
+}
+
+// Past the backlog the stream is live: a reader that falls behind loses lines
+// rather than holding up the stream.
+func TestReadLogs_DropsOnlyPastTheBacklog(t *testing.T) {
+	const backlog, live = 10, 200
+	out := make(chan *LogItem, 2)
+	opts := &LogOptions{Path: "ns/pod", Container: "c1", Lines: backlog}
+	lines, done := collectSlowly(out)
+
+	result := readLogs(context.Background(), numberedLines(backlog+live), out, opts)
+	close(out)
+	<-done
+
+	assert.Equal(t, streamEOF, result)
+	want := make([]string, backlog)
+	for i := range want {
+		want[i] = fmt.Sprintf("line %d", i)
+	}
+	if assert.GreaterOrEqual(t, len(*lines), backlog) {
+		assert.Equal(t, want, (*lines)[:backlog])
+	}
+	assert.Less(t, len(*lines), backlog+live, "live lines should be dropped when the channel is full")
 }
 
 func TestReadLogs_CancelStopsEarly(t *testing.T) {
@@ -129,4 +194,34 @@ func TestReadLogs_PartialLineAtEOF(t *testing.T) {
 		}
 	}
 	assert.True(t, foundPartial, "partial line at EOF should be emitted")
+}
+
+func TestBacklogLines(t *testing.T) {
+	uu := map[string]struct {
+		opts LogOptions
+		e    int64
+	}{
+		"tail": {
+			opts: LogOptions{Lines: 100, SinceSeconds: -1},
+			e:    100,
+		},
+		"time-window": {
+			opts: LogOptions{Lines: 100, Buffer: 5000, SinceSeconds: 60},
+			e:    5000,
+		},
+		"time-window-unbounded": {
+			opts: LogOptions{Lines: 100, SinceSeconds: 60},
+			e:    -1,
+		},
+		"head": {
+			opts: LogOptions{Lines: 100, Head: true},
+			e:    -1,
+		},
+	}
+
+	for k, u := range uu {
+		t.Run(k, func(t *testing.T) {
+			assert.Equal(t, u.e, backlogLines(u.opts.ToPodLogOptions()))
+		})
+	}
 }

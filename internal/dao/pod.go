@@ -484,12 +484,24 @@ func readLogs(ctx context.Context, stream io.ReadCloser, out chan<- *LogItem, op
 	}()
 
 	r := bufio.NewReader(stream)
-	var droppedLines int64
+	backlog := backlogLines(opts.ToPodLogOptions())
+	var sent, droppedLines int64
 
 	for {
 		bytes, err := r.ReadBytes('\n')
 		if err == nil {
 			item := opts.ToLogItem(tviewx.EscapeBytes(bytes))
+			if backlog < 0 || sent < backlog {
+				// History can wait for the consumer. Only live output is
+				// dropped when the consumer falls behind.
+				select {
+				case <-ctx.Done():
+					return streamCanceled
+				case out <- item:
+					sent++
+				}
+				continue
+			}
 			select {
 			case <-ctx.Done():
 				return streamCanceled

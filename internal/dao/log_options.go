@@ -130,6 +130,17 @@ func (o *LogOptions) bufferLimit() *int64 {
 	return &o.Buffer
 }
 
+// backlogLines returns how many lines at the start of a stream replay history
+// before it turns live, or -1 if all of it is history or the amount is not
+// known.
+func backlogLines(o *v1.PodLogOptions) int64 {
+	if !o.Follow || o.TailLines == nil {
+		return -1
+	}
+
+	return *o.TailLines
+}
+
 // ToLogItem add a log header to display po/co information along with the log message.
 func (o *LogOptions) ToLogItem(bytes []byte) *LogItem {
 	item := NewLogItem(bytes)
