@@ -4,7 +4,9 @@
 package view
 
 import (
+	"bytes"
 	"context"
+	"strings"
 
 	"github.com/derailed/k9s/internal/config"
 	"github.com/derailed/k9s/internal/model"
@@ -21,6 +23,8 @@ type Logger struct {
 	app            *App
 	title, subject string
 	cmdBuff        *model.FishBuff
+	lineLimit      int
+	lineCount      int
 }
 
 // NewLogger returns a logger viewer.
@@ -30,6 +34,46 @@ func NewLogger(app *App) *Logger {
 		app:      app,
 		actions:  ui.NewKeyActions(),
 		cmdBuff:  model.NewFishBuff('/', model.FilterBuffer),
+	}
+}
+
+// SetLineLimit sets how many lines the view keeps, zero meaning all of them.
+// The view holds up to a quarter more before Trim cuts it back to the limit.
+//
+// tview's own limit (SetMaxLines) is not used: it trims in every draw of a
+// full view, which means indexing the whole text again each time, and it
+// restarts the row count when it does, so that the first step up from the end
+// lands on the oldest line instead of the one above.
+func (l *Logger) SetLineLimit(n int) {
+	l.lineLimit = n
+	l.SetMaxLines(0)
+}
+
+// Write adds to the view's text and keeps count of the lines for Trim.
+func (l *Logger) Write(p []byte) (int, error) {
+	l.lineCount += bytes.Count(p, []byte{'\n'})
+
+	return l.TextView.Write(p)
+}
+
+// Trim drops the oldest lines once the view holds a good deal more than its
+// limit. It is for a view that shows the end of its text and will go on doing
+// so: the index tview keeps of the text starts over, and with it the row the
+// view is scrolled to.
+func (l *Logger) Trim() {
+	if l.lineLimit <= 0 || l.lineCount <= l.lineLimit+l.lineLimit/4 {
+		return
+	}
+	// The count is a tally of what was written and only says when to look. A
+	// cleared or replaced text has fewer lines than that.
+	text := l.GetText(false)
+	l.lineCount = strings.Count(text, "\n")
+	cut := 0
+	for ; l.lineCount > l.lineLimit; l.lineCount-- {
+		cut += strings.IndexByte(text[cut:], '\n') + 1
+	}
+	if cut > 0 {
+		l.SetText(text[cut:])
 	}
 }
 

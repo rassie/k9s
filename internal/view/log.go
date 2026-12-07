@@ -96,7 +96,7 @@ func (l *Log) Init(ctx context.Context) (err error) {
 	l.logs.SetText("[orange::d]" + logMessage + "[::D]")
 	l.waiting = true
 	l.logs.SetWrap(l.app.Config.K9s.Logger.TextWrap)
-	l.logs.SetMaxLines(l.app.Config.K9s.Logger.BufferSize)
+	l.logs.SetLineLimit(l.app.Config.K9s.Logger.BufferSize)
 
 	l.ansiWriter = tviewx.ANSIWriter(l.logs)
 	l.AddItem(l.logs, 0, 1, true)
@@ -389,6 +389,7 @@ func (l *Log) Flush(lines [][]byte) {
 		} else {
 			l.logs.ScrollToEnd()
 		}
+		l.logs.Trim()
 	}
 }
 
